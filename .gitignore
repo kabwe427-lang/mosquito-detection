@@ -16,3 +16,12 @@ __pycache__/
 *.keras
 *.pt
 *.pth
+.env.local
+.env.*.local
+
+# Satellite imagery and generated datasets
+data/raw/
+data/processed/
+
+# Generated search results
+sentinel2_search_results.txt
