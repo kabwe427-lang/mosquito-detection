@@ -5,12 +5,7 @@ BASE_DIR = Path("data/processed/water_candidates")
 
 INPUT_FILE = (
     BASE_DIR
-    / "lusaka_consolidated_candidate_assessment_sentinel1_20261205.csv"
-)
-
-STABILITY_FILE = (
-    BASE_DIR
-    / "lusaka_sentinel1_candidate_stability_comparison_20261205.csv"
+    / "lusaka_final_assessment_with_sentinel1_stability_20261205.csv"
 )
 
 OUTPUT_FILE = (
@@ -18,79 +13,103 @@ OUTPUT_FILE = (
     / "lusaka_multi_source_evidence_comparison_20261205.csv"
 )
 
-# Load both datasets.
+# Load the latest integrated assessment.
 assessment = pd.read_csv(INPUT_FILE)
-stability = pd.read_csv(STABILITY_FILE)
 
 print("Integrated assessment records:", len(assessment))
-print("Sentinel-1 stability records:", len(stability))
 
 # Check candidate identifiers.
 if assessment["candidate_id"].duplicated().any():
-    raise ValueError("Duplicate candidate IDs in assessment.")
+    raise ValueError("Duplicate candidate IDs detected.")
 
-if stability["candidate_id"].duplicated().any():
-    raise ValueError("Duplicate candidate IDs in stability data.")
+if len(assessment) != 6:
+    raise ValueError(
+        f"Expected 6 candidates; found {len(assessment)}."
+    )
 
-if set(assessment["candidate_id"]) != set(stability["candidate_id"]):
-    raise ValueError("Candidate IDs do not match.")
-
-# Select Sentinel-1 stability evidence.
-stability_columns = [
-    "candidate_id",
-    "VV_variability_order",
-    "VH_variability_order",
-]
-
-stability_evidence = stability[stability_columns].copy()
-
-# Combine the two datasets.
-comparison = assessment.merge(
-    stability_evidence,
-    on="candidate_id",
-    how="left",
-    validate="one_to_one",
-)
-
-# Select evidence from all four sources.
+# Select evidence from all sources.
 comparison_columns = [
     "candidate_id",
     "final_rank",
     "coverage_eligible",
     "coverage_status",
+
+    # Sentinel-2 spectral evidence
     "mean_ndwi",
     "mean_mndwi",
     "ndwi_positive",
     "mndwi_positive",
+    "spectral_evidence",
+    "spectral_evidence_limitation",
+
+    # Land-cover evidence
     "permanent_water_pct",
     "built_up_pct",
     "tree_cover_pct",
     "grassland_pct",
     "water_dominant_buffer",
     "built_up_dominant_buffer",
-    "preliminary_interpretation",
+    "landcover_context",
+    "landcover_limitation",
+
+    # Visual evidence
     "visual_confidence",
-    "field_verification_required",
+    "visual_evidence",
+    "visual_evidence_limitation",
+
+    # Sentinel-1 radar evidence
     "VV_mean_dB",
     "VH_mean_dB",
     "VV_std_dB",
     "VH_std_dB",
     "VV_variability_order",
     "VH_variability_order",
+    "VV_range_dB",
+    "VH_range_dB",
     "number_of_dates",
+    "radar_temporal_observations",
+    "radar_limitation",
+    "sentinel1_coverage_interpretation",
+    "sentinel1_evidence_limitation",
+
+    # Ground observations
+    "observation_date",
+    "observation_location",
+    "observation_proximity",
+    "candidate_feature_confirmed",
+    "observed_water_body_type",
+    "observed_water_presence",
+    "possible_water_management",
+    "reported_environmental_observation",
+    "mosquito_breeding_activity",
+    "ground_observation_limitation",
+
+    # Overall assessment
+    "preliminary_interpretation",
+    "overall_assessment",
+    "uncertainty_status",
+    "field_verification_required",
+    "field_verification_status",
+    "screening_status",
+    "acquisition_date_limitation",
 ]
 
+# Verify that all required columns exist.
 missing_columns = [
-    column for column in comparison_columns
-    if column not in comparison.columns
+    column
+    for column in comparison_columns
+    if column not in assessment.columns
 ]
 
 if missing_columns:
-    raise ValueError(f"Missing required columns: {missing_columns}")
+    raise ValueError(
+        f"Missing required columns: {missing_columns}"
+    )
 
-evidence_matrix = comparison[comparison_columns].copy()
+# Create the evidence matrix.
+evidence_matrix = assessment[comparison_columns].copy()
 
-# Verify that the original rankings remain unchanged.
+# Preserve the original candidate rankings.
 if not evidence_matrix["final_rank"].equals(
     assessment["final_rank"]
 ):
@@ -101,12 +120,38 @@ if not evidence_matrix["coverage_eligible"].equals(
 ):
     raise ValueError("Coverage eligibility has changed.")
 
-if evidence_matrix[
-    ["VV_variability_order", "VH_variability_order"]
-].isnull().any().any():
-    raise ValueError("Missing Sentinel-1 stability comparisons.")
+# Check Sentinel-1 measurements.
+radar_columns = [
+    "VV_mean_dB",
+    "VH_mean_dB",
+    "VV_std_dB",
+    "VH_std_dB",
+    "VV_range_dB",
+    "VH_range_dB",
+    "VV_variability_order",
+    "VH_variability_order",
+]
 
-# Save the evidence comparison.
+if evidence_matrix[radar_columns].isnull().any().any():
+    raise ValueError("Missing Sentinel-1 measurements.")
+
+# Check that evidence limitations are documented.
+limitation_columns = [
+    "spectral_evidence_limitation",
+    "landcover_limitation",
+    "visual_evidence_limitation",
+    "radar_limitation",
+    "sentinel1_evidence_limitation",
+    "ground_observation_limitation",
+]
+
+for column in limitation_columns:
+    if evidence_matrix[column].isnull().any():
+        raise ValueError(
+            f"Missing evidence limitations in {column}."
+        )
+
+# Save the comparison.
 evidence_matrix.to_csv(OUTPUT_FILE, index=False)
 
 print("\nMulti-source evidence comparison completed.")
@@ -123,11 +168,14 @@ print(
             "visual_confidence",
             "VV_variability_order",
             "VH_variability_order",
+            "VV_range_dB",
+            "VH_range_dB",
             "field_verification_required",
         ]
     ].to_string(index=False)
 )
 
 print("\nOriginal rankings preserved.")
+print("Evidence limitations documented.")
 print("Output saved to:")
 print(OUTPUT_FILE)

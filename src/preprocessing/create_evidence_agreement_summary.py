@@ -18,6 +18,9 @@ data = pd.read_csv(INPUT_FILE)
 if data["candidate_id"].duplicated().any():
     raise ValueError("Duplicate candidate IDs detected.")
 
+if len(data) != 6:
+    raise ValueError(f"Expected 6 candidates; found {len(data)}.")
+
 required = [
     "candidate_id",
     "final_rank",
@@ -30,6 +33,12 @@ required = [
     "visual_confidence",
     "VV_variability_order",
     "VH_variability_order",
+    "VV_range_dB",
+    "VH_range_dB",
+    "sentinel1_coverage_interpretation",
+    "observed_water_presence",
+    "mosquito_breeding_activity",
+    "ground_observation_limitation",
     "field_verification_required",
 ]
 
@@ -37,6 +46,7 @@ missing = [c for c in required if c not in data.columns]
 
 if missing:
     raise ValueError(f"Missing columns: {missing}")
+
 
 def classify_spectral(row):
     ndwi = bool(row["ndwi_positive"])
@@ -71,6 +81,12 @@ summary = data[
         "visual_confidence",
         "VV_variability_order",
         "VH_variability_order",
+        "VV_range_dB",
+        "VH_range_dB",
+        "sentinel1_coverage_interpretation",
+        "observed_water_presence",
+        "mosquito_breeding_activity",
+        "ground_observation_limitation",
         "field_verification_required",
     ]
 ].copy()
@@ -84,7 +100,12 @@ summary["worldcover_context"] = data.apply(
 )
 
 summary["radar_stability_observation"] = (
-    "Relative variability only; not water confirmation"
+    "Relative backscatter variability across three dates; "
+    "not water or breeding-site confirmation"
+)
+
+summary["ground_evidence_interpretation"] = (
+    "Interpret using the recorded observation and its limitations"
 )
 
 summary = summary[
@@ -98,10 +119,25 @@ summary = summary[
         "visual_confidence",
         "VV_variability_order",
         "VH_variability_order",
+        "VV_range_dB",
+        "VH_range_dB",
+        "sentinel1_coverage_interpretation",
         "radar_stability_observation",
+        "observed_water_presence",
+        "mosquito_breeding_activity",
+        "ground_observation_limitation",
+        "ground_evidence_interpretation",
         "field_verification_required",
     ]
 ]
+
+if not summary["final_rank"].equals(data["final_rank"]):
+    raise ValueError("Original candidate rankings have changed.")
+
+if not summary["coverage_eligible"].equals(
+    data["coverage_eligible"]
+):
+    raise ValueError("Coverage eligibility has changed.")
 
 summary.to_csv(OUTPUT_FILE, index=False)
 
