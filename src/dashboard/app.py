@@ -1,8 +1,31 @@
 from pathlib import Path
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
+try:
+    from src.dashboard.field_verification import (
+        init_db,
+        add_record,
+        get_records,
+        update_record,
+        delete_record,
+        VERIFICATION_STATUSES,
+        WATER_PRESENCE_OPTIONS,
+    )
+    from src.dashboard.data_quality import run_data_quality_checks
 
+except ModuleNotFoundError:
+    from field_verification import (
+        init_db,
+        add_record,
+        get_records,
+        update_record,
+        delete_record,
+        VERIFICATION_STATUSES,
+        WATER_PRESENCE_OPTIONS,
+    )
+    from data_quality import run_data_quality_checks
 
 # Project paths
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,14 +93,14 @@ def load_data():
         "final_rank", na_position="last"
     )
 
-st.title("🛰️ MosquitoWatchAI")
+st.title("🛰️ MosquitoWatch")
 
 st.subheader(
     "Satellite-Based Mosquito Habitat Screening"
 )
 
 st.caption(
-    "AI-Based Mosquito Breeding Site Detection System | "
+    "Geospatial Mosquito Habitat Screening System | "
     "Lusaka District, Zambia"
 )
 
@@ -110,13 +133,13 @@ col1, col2, col3, col4 = st.columns(4)
 col1.metric("Total candidates", len(data))
 col2.metric("Coverage eligible", len(eligible))
 col3.metric("Investigation only", len(investigation))
-col4.metric("Breeding sites confirmed", 0)
+col4.metric("Confirmed breeding sites", 0)
 
 
 st.divider()
 
 # Candidate filtering
-st.sidebar.title("MosquitoWatchAI")
+st.sidebar.title("MosquitoWatch")
 st.sidebar.caption("Lusaka District Screening System")
 
 st.sidebar.markdown("---")
@@ -337,6 +360,217 @@ st.download_button(
     file_name="lusaka_candidate_screening_results.csv",
     mime="text/csv",
 )
+
+# Field verification management
+st.divider()
+st.header("Field Verification Management")
+
+st.info(
+    "Record observations collected during field visits. "
+    "Field observations are separate from satellite evidence "
+    "and do not independently confirm mosquito breeding."
+)
+
+# Initialise the database
+init_db()
+
+# Candidate selection
+candidate_ids = sorted(data["candidate_id"].dropna().unique().tolist())
+
+selected_field_candidate = st.selectbox(
+    "Select candidate for field verification",
+    candidate_ids,
+    key="field_candidate",
+)
+
+st.markdown("### Register a field visit")
+
+with st.form("field_verification_form"):
+
+    verification_status = st.selectbox(
+        "Verification status",
+        VERIFICATION_STATUSES,
+    )
+
+    visit_date = st.date_input(
+        "Visit date",
+        value=None,
+    )
+
+    water_presence = st.selectbox(
+        "Water presence",
+        WATER_PRESENCE_OPTIONS,
+    )
+
+    observations = st.text_area(
+        "General observations",
+        placeholder="Enter observations from the field visit...",
+    )
+
+    follow_up_notes = st.text_area(
+        "Follow-up notes",
+        placeholder="Enter any follow-up actions required...",
+    )
+
+    submitted = st.form_submit_button("Save field record")
+
+    if submitted:
+        if verification_status == "Visited" and visit_date is None:
+            st.error("Please provide a visit date for a completed visit.")
+        else:
+            saved_date = (
+                visit_date.isoformat()
+                if visit_date is not None
+                else None
+            )
+
+            add_record(
+                candidate_id=selected_field_candidate,
+                district_name="Lusaka District",
+                verification_status=verification_status,
+                visit_date=saved_date,
+                water_presence=water_presence,
+                observations=observations,
+                follow_up_notes=follow_up_notes,
+            )
+
+            st.success("Field verification record saved.")
+            st.rerun()
+
+
+# Display existing records
+st.markdown("### Saved field verification records")
+
+records = get_records(selected_field_candidate)
+
+if records:
+    records_df = pd.DataFrame(records)
+
+    visible_columns = [
+        "id",
+        "candidate_id",
+        "district_name",
+        "verification_status",
+        "visit_date",
+        "water_presence",
+        "observations",
+        "follow_up_notes",
+    ]
+
+    st.dataframe(
+        records_df[visible_columns],
+        width="stretch",
+        hide_index=True,
+    )
+
+    st.markdown("### Update or delete a record")
+
+    record_options = {
+        f"Record {record['id']} — {record['verification_status']}": record
+        for record in records
+    }
+
+    selected_record_label = st.selectbox(
+        "Select record",
+        list(record_options.keys()),
+        key="record_to_manage",
+    )
+
+    selected_record = record_options[selected_record_label]
+
+    with st.form("update_field_record_form"):
+
+        updated_status = st.selectbox(
+            "Updated verification status",
+            VERIFICATION_STATUSES,
+            index=VERIFICATION_STATUSES.index(
+                selected_record["verification_status"]
+            ),
+        )
+
+        existing_date = selected_record["visit_date"]
+
+        updated_date = st.date_input(
+            "Updated visit date",
+            value=(
+                datetime.strptime(existing_date, "%Y-%m-%d").date()
+                if existing_date
+                else None
+            ),
+        )
+
+        updated_water = st.selectbox(
+            "Updated water presence",
+            WATER_PRESENCE_OPTIONS,
+            index=WATER_PRESENCE_OPTIONS.index(
+                selected_record["water_presence"]
+            ),
+        )
+
+        updated_observations = st.text_area(
+            "Updated observations",
+            value=selected_record["observations"] or "",
+        )
+
+        updated_follow_up = st.text_area(
+            "Updated follow-up notes",
+            value=selected_record["follow_up_notes"] or "",
+        )
+
+        update_submitted = st.form_submit_button("Update record")
+
+        if update_submitted:
+            if updated_status == "Visited" and updated_date is None:
+                st.error("Please provide a visit date for a completed visit.")
+            else:
+                update_record(
+                    record_id=selected_record["id"],
+                    verification_status=updated_status,
+                    visit_date=(
+                        updated_date.isoformat()
+                        if updated_date is not None
+                        else None
+                    ),
+                    water_presence=updated_water,
+                    observations=updated_observations,
+                    follow_up_notes=updated_follow_up,
+                )
+
+                st.success("Field record updated.")
+                st.rerun()
+
+    if st.button("Delete selected field record"):
+        delete_record(selected_record["id"])
+        st.success("Field record deleted.")
+        st.rerun()
+
+else:
+    st.info("No field verification records have been saved for this candidate yet.")
+
+# Automated data quality checks
+st.divider()
+st.header("Automated Data Quality Checks")
+
+quality_results = run_data_quality_checks(data)
+
+passed_checks = (quality_results["status"] == "PASS").sum()
+failed_checks = (quality_results["status"] == "FAIL").sum()
+
+quality_col1, quality_col2 = st.columns(2)
+
+quality_col1.metric("Checks passed", int(passed_checks))
+quality_col2.metric("Checks failed", int(failed_checks))
+
+st.dataframe(
+    quality_results,
+    width="stretch",
+    hide_index=True,
+)
+
+if failed_checks == 0:
+    st.success("All automated data quality checks passed.")
+else:
+    st.warning("One or more data quality checks need attention.")
 
 st.caption(
     "Research screening output — candidate locations and satellite "
