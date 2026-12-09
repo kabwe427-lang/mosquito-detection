@@ -1,16 +1,8 @@
 import pandas as pd
 
 
-EXPECTED_CANDIDATE_COUNT = 6
-
-VALID_COVERAGE_STATUSES = {
-    "eligible",
-    "investigation_only",
-}
-
-
 def run_data_quality_checks(data):
-    """Run automated quality checks on the combined candidate dataset."""
+    """Run automated quality checks on district candidate screening results."""
 
     results = []
 
@@ -21,64 +13,48 @@ def run_data_quality_checks(data):
             "details": details,
         })
 
-    # 1. Expected candidate count
-    count_ok = len(data) == EXPECTED_CANDIDATE_COUNT
-
-    record_check(
-        "Candidate count",
-        count_ok,
-        f"Expected {EXPECTED_CANDIDATE_COUNT}; found {len(data)}.",
-    )
-
-    # 2. Required columns
     required_columns = [
         "candidate_id",
+        "district_name",
+        "pixel_count",
+        "area_m2",
+        "area_hectares",
         "longitude",
         "latitude",
-        "coverage_status",
-        "coverage_eligible",
-        "field_verification_required",
-        "breeding_site_confirmation",
-        "spectral_evidence",
-        "landcover_context",
-        "visual_evidence",
-        "radar_temporal_observations",
+        "water_observations",
+        "valid_observations",
+        "persistence_pct",
+        "observation_coverage_pct",
+        "repeated_detection_pct",
+        "screening_category",
     ]
 
     missing_columns = [
-        column
-        for column in required_columns
+        column for column in required_columns
         if column not in data.columns
     ]
 
     record_check(
         "Required columns",
-        len(missing_columns) == 0,
-        (
-            "All required columns are available."
-            if not missing_columns
-            else f"Missing columns: {missing_columns}"
-        ),
+        not missing_columns,
+        "All required columns are available."
+        if not missing_columns
+        else f"Missing columns: {missing_columns}",
     )
 
     if missing_columns:
         return pd.DataFrame(results)
 
-    # 3. Candidate ID completeness
-    ids_complete = (
-        data["candidate_id"].notna().all()
-        and data["candidate_id"].astype(str).str.strip().ne("").all()
-    )
-
     record_check(
         "Candidate ID completeness",
-        ids_complete,
+        data["candidate_id"].notna().all()
+        and data["candidate_id"].astype(str).str.strip().ne("").all(),
         "All candidates have an ID."
-        if ids_complete
-        else "One or more candidate IDs are missing.",
+        if data["candidate_id"].notna().all()
+        and data["candidate_id"].astype(str).str.strip().ne("").all()
+        else "Missing or empty candidate IDs detected.",
     )
 
-    # 4. Duplicate candidate IDs
     duplicates = data["candidate_id"].duplicated().sum()
 
     record_check(
@@ -87,7 +63,6 @@ def run_data_quality_checks(data):
         f"Duplicate IDs found: {duplicates}.",
     )
 
-    # 5. Coordinate completeness and validity
     longitude = pd.to_numeric(data["longitude"], errors="coerce")
     latitude = pd.to_numeric(data["latitude"], errors="coerce")
 
@@ -101,111 +76,119 @@ def run_data_quality_checks(data):
     record_check(
         "Coordinate validity",
         coordinates_valid,
-        "All coordinates are present and within valid geographic ranges."
+        "All coordinates are valid."
         if coordinates_valid
-        else "Missing or invalid longitude/latitude values detected.",
+        else "Missing or invalid geographic coordinates detected.",
     )
 
-    # 6. Coverage classification
-    statuses = (
-        data["coverage_status"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-    )
-
-    coverage_valid = statuses.isin(
-        VALID_COVERAGE_STATUSES
-    ).all()
-
-    record_check(
-        "Coverage classification",
-        coverage_valid,
-        "All coverage statuses are recognised."
-        if coverage_valid
-        else "Unrecognised coverage status detected.",
-    )
-
-    # 7. Coverage consistency
-    eligible_values = (
-        data["coverage_eligible"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-    )
-
-    eligibility_consistent = (
-        (
-            (statuses == "eligible")
-            & (eligible_values == "true")
-        )
-        |
-        (
-            (statuses == "investigation_only")
-            & (eligible_values == "false")
-        )
-    ).all()
-
-    record_check(
-        "Coverage consistency",
-        eligibility_consistent,
-        "Coverage status and eligibility values agree."
-        if eligibility_consistent
-        else "Coverage status and eligibility values do not agree.",
-    )
-
-    # 8. Required field verification
-    verification_required = (
-        data["field_verification_required"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
-        .eq("yes")
-        .all()
-    )
-
-    record_check(
-        "Field verification requirement",
-        verification_required,
-        "All candidates are correctly flagged for field verification."
-        if verification_required
-        else "One or more candidates are not flagged for field verification.",
-    )
-
-    # 9. Satellite evidence completeness
-    evidence_columns = [
-        "spectral_evidence",
-        "landcover_context",
-        "visual_evidence",
-        "radar_temporal_observations",
+    numeric_columns = [
+        "pixel_count",
+        "area_m2",
+        "area_hectares",
+        "water_observations",
+        "valid_observations",
+        "persistence_pct",
+        "observation_coverage_pct",
+        "repeated_detection_pct",
     ]
 
-    evidence_complete = data[evidence_columns].notna().all().all()
+    numeric_data = {
+        column: pd.to_numeric(data[column], errors="coerce")
+        for column in numeric_columns
+    }
 
-    record_check(
-        "Evidence completeness",
-        evidence_complete,
-        "All four evidence categories contain values."
-        if evidence_complete
-        else "Missing values detected in one or more evidence categories.",
+    numeric_complete = all(
+        values.notna().all()
+        for values in numeric_data.values()
     )
 
-    # 10. Breeding-site confirmation integrity
-    confirmation = (
-        data["breeding_site_confirmation"]
-        .astype(str)
-        .str.strip()
-        .str.lower()
+    record_check(
+        "Numeric data completeness",
+        numeric_complete,
+        "All required numeric fields contain valid numbers."
+        if numeric_complete
+        else "Missing or non-numeric values detected.",
     )
 
-    confirmation_valid = confirmation.eq("not confirmed").all()
+    if numeric_complete:
+        positive_area = (
+            (numeric_data["pixel_count"] > 0).all()
+            and (numeric_data["area_m2"] > 0).all()
+            and (numeric_data["area_hectares"] > 0).all()
+        )
+
+        record_check(
+            "Positive candidate area",
+            positive_area,
+            "All candidates have positive area."
+            if positive_area
+            else "Zero or negative candidate area detected.",
+        )
+
+        observations_valid = (
+            (numeric_data["valid_observations"] > 0).all()
+            and (numeric_data["water_observations"] > 0).all()
+            and (
+                numeric_data["water_observations"]
+                <= numeric_data["valid_observations"]
+            ).all()
+        )
+
+        record_check(
+            "Observation count validity",
+            observations_valid,
+            "Observation counts are within valid ranges."
+            if observations_valid
+            else "Invalid water or valid observation counts detected.",
+        )
+
+        percentages_valid = all(
+            numeric_data[column].between(0, 100).all()
+            for column in [
+                "persistence_pct",
+                "observation_coverage_pct",
+                "repeated_detection_pct",
+            ]
+        )
+
+        record_check(
+            "Percentage range validity",
+            percentages_valid,
+            "All percentages are between 0 and 100."
+            if percentages_valid
+            else "A percentage is outside the valid range.",
+        )
+
+    allowed_categories = {
+        "Higher screening priority",
+        "Further investigation",
+        "Limited temporal evidence",
+    }
+
+    categories_valid = (
+        data["screening_category"].notna().all()
+        and data["screening_category"].isin(allowed_categories).all()
+    )
 
     record_check(
-        "Breeding-site confirmation integrity",
-        confirmation_valid,
-        "No candidate is incorrectly marked as a confirmed breeding site."
-        if confirmation_valid
-        else "Unexpected breeding-site confirmation value detected.",
+        "Screening category validity",
+        categories_valid,
+        "All screening categories are recognised."
+        if categories_valid
+        else "Missing or unrecognised screening category detected.",
+    )
+
+    district_complete = (
+        data["district_name"].notna().all()
+        and data["district_name"].astype(str).str.strip().ne("").all()
+    )
+
+    record_check(
+        "District name completeness",
+        district_complete,
+        "All candidates have a district name."
+        if district_complete
+        else "Missing district names detected.",
     )
 
     return pd.DataFrame(results)

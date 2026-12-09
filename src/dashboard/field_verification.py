@@ -113,30 +113,35 @@ def add_record(
         return cursor.lastrowid
 
 
-def get_records(candidate_id=None):
-    """Retrieve all records or records for one candidate."""
+def get_records(candidate_id=None, district_name=None):
+    """Retrieve records, optionally filtered by candidate and district."""
+
+    query = """
+        SELECT *
+        FROM field_verification
+    """
+
+    conditions = []
+    parameters = []
+
+    if candidate_id:
+        conditions.append("candidate_id = ?")
+        parameters.append(candidate_id)
+
+    if district_name:
+        conditions.append("district_name = ?")
+        parameters.append(district_name)
+
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+
+    query += " ORDER BY updated_at DESC, id DESC"
 
     with get_connection() as connection:
-
-        if candidate_id:
-            rows = connection.execute(
-                """
-                SELECT *
-                FROM field_verification
-                WHERE candidate_id = ?
-                ORDER BY updated_at DESC, id DESC
-                """,
-                (candidate_id,),
-            ).fetchall()
-
-        else:
-            rows = connection.execute(
-                """
-                SELECT *
-                FROM field_verification
-                ORDER BY updated_at DESC, id DESC
-                """
-            ).fetchall()
+        rows = connection.execute(
+            query,
+            parameters,
+        ).fetchall()
 
     return [dict(row) for row in rows]
 
