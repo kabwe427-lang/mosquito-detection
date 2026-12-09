@@ -25,3 +25,6 @@ data/processed/
 
 # Generated search results
 sentinel2_search_results.txt
+
+# Streamlit secrets and authentication credentials
+.streamlit/secrets.toml

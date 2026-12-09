@@ -1,8 +1,16 @@
 from pathlib import Path
-from datetime import datetime
+from datetime import date, datetime
+import re
+import sys
 
 import pandas as pd
 import streamlit as st
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 try:
     from src.dashboard.field_verification import (
         init_db,
@@ -14,6 +22,9 @@ try:
         WATER_PRESENCE_OPTIONS,
     )
     from src.dashboard.data_quality import run_data_quality_checks
+    from src.dashboard.results import discover_runs, load_candidates
+    from src.pipeline.runner import run_district_pipeline
+    from src.dashboard.auth import require_login
 
 except ModuleNotFoundError:
     from field_verification import (
@@ -26,409 +37,512 @@ except ModuleNotFoundError:
         WATER_PRESENCE_OPTIONS,
     )
     from data_quality import run_data_quality_checks
-
-# Project paths
-ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = ROOT / "data" / "processed" / "water_candidates"
-
-COORDINATE_FILE = (
-    DATA_DIR / "lusaka_candidate_priority_ranking_20261114.csv"
-)
-REPORT_FILE = (
-    DATA_DIR / "lusaka_final_candidate_interpretation_report_20261205.csv"
-)
-ASSESSMENT_FILE = (
-    DATA_DIR / "lusaka_final_assessment_with_sentinel1_stability_20261205.csv"
-)
+    from results import discover_runs, load_candidates
+    from pipeline.runner import run_district_pipeline
+    from auth import require_login
 
 
 st.set_page_config(
-    page_title="Lusaka Mosquito Habitat Screening",
+    page_title="MosquitoWatch",
     page_icon="🛰️",
     layout="wide",
 )
+# Require login before accessing the dashboard
+require_login()
 
-
-@st.cache_data
-def load_data():
-    coordinates = pd.read_csv(COORDINATE_FILE)
-    report = pd.read_csv(REPORT_FILE)
-    assessment = pd.read_csv(ASSESSMENT_FILE)
-
-    coordinates = coordinates[
-        [
-            "candidate_id",
-            "longitude",
-            "latitude",
-            "priority_rank",
-            "priority_score",
-        ]
-    ]
-
-    data = coordinates.merge(
-        report,
-        on="candidate_id",
-        how="inner",
-        validate="one_to_one",
-    )
-
-    extra_columns = [
-        column
-        for column in assessment.columns
-        if column not in data.columns
-    ]
-
-    data = data.merge(
-        assessment[["candidate_id"] + extra_columns],
-        on="candidate_id",
-        how="left",
-        validate="one_to_one",
-    )
-
-    data["final_rank"] = pd.to_numeric(
-        data["final_rank"], errors="coerce"
-    )
-
-    return data.sort_values(
-        "final_rank", na_position="last"
-    )
+# --------------------------------------------------
+# Application heading
+# --------------------------------------------------
 
 st.title("🛰️ MosquitoWatch")
 
-st.subheader(
-    "Satellite-Based Mosquito Habitat Screening"
-)
+st.subheader("Geospatial Mosquito Habitat Screening System")
 
 st.caption(
-    "Geospatial Mosquito Habitat Screening System | "
-    "Lusaka District, Zambia"
+    "District-based satellite screening using three Sentinel-2 dates"
 )
-
 
 st.info(
-    "This prototype presents potential water-habitat candidates "
-    "identified through satellite-based analysis. Satellite evidence "
-    "does not confirm mosquito breeding activity. Field verification "
-    "is required."
+    "MosquitoWatch screens for potential mosquito habitat candidates "
+    "using satellite-derived environmental evidence. Screening results "
+    "do not confirm mosquito breeding activity. Field verification is required."
 )
 
 
-# Load project results
-try:
-    data = load_data()
-except Exception as error:
-    st.error(f"Could not load project data: {error}")
+# --------------------------------------------------
+# District image and boundary upload
+# --------------------------------------------------
+
+st.header("Process a new district")
+
+st.write(
+    "Upload a district boundary and exactly three Sentinel-2 "
+    "GeoTIFF images from different acquisition dates."
+)
+
+with st.form("district_processing_form"):
+    district_name = st.text_input(
+        "District name",
+        placeholder="e.g. Lusaka",
+    )
+
+    boundary_file = st.file_uploader(
+        "District boundary (GeoJSON)",
+        type=["geojson", "json"],
+        accept_multiple_files=False,
+    )
+
+    image_files = st.file_uploader(
+        "Three Sentinel-2 images (GeoTIFF)",
+        type=["tif", "tiff"],
+        accept_multiple_files=True,
+    )
+
+    process_submitted = st.form_submit_button(
+        "Process district"
+    )
+
+if process_submitted:
+    if not district_name.strip():
+        st.error("Please enter a district name.")
+
+    elif boundary_file is None:
+        st.error("Please upload the district boundary.")
+
+    elif image_files is None or len(image_files) != 3:
+        st.error("Please upload exactly three Sentinel-2 images.")
+
+    else:
+        image_dates = []
+
+        for uploaded_file in image_files:
+            match = re.search(
+                r"(?<!\d)(20\d{6})(?!\d)",
+                Path(uploaded_file.name).name,
+            )
+
+            if not match:
+                st.error(
+                    f"Could not identify an acquisition date "
+                    f"in {uploaded_file.name}. "
+                    "Use filenames containing a YYYYMMDD date."
+                )
+                st.stop()
+
+            try:
+                datetime.strptime(match.group(1), "%Y%m%d")
+            except ValueError:
+                st.error(
+                    f"Invalid acquisition date in {uploaded_file.name}."
+                )
+                st.stop()
+
+            image_dates.append(match.group(1))
+
+        if len(set(image_dates)) != 3:
+            st.error(
+                "The three Sentinel-2 images must have "
+                "three different acquisition dates."
+            )
+            st.stop()
+
+        safe_district = re.sub(
+            r"[^a-zA-Z0-9_-]+",
+            "_",
+            district_name.strip().lower(),
+        ).strip("_")
+
+        upload_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        upload_dir = (
+            Path("data/raw/uploads")
+            / safe_district
+            / upload_id
+        )
+
+        upload_dir.mkdir(parents=True, exist_ok=False)
+
+        boundary_path = upload_dir / "district_boundary.geojson"
+        boundary_path.write_bytes(boundary_file.getvalue())
+
+        image_paths = []
+
+        for index, uploaded_file in enumerate(image_files, start=1):
+            image_name = Path(uploaded_file.name).name
+
+            if not image_name.lower().endswith((".tif", ".tiff")):
+                st.error("One of the uploaded files is not a GeoTIFF.")
+                st.stop()
+
+            image_path = upload_dir / f"{index}_{image_name}"
+            image_path.write_bytes(uploaded_file.getvalue())
+            image_paths.append(str(image_path))
+
+        try:
+            with st.spinner("Processing district satellite imagery..."):
+                result = run_district_pipeline(
+                    district_name=district_name.strip(),
+                    boundary_path=str(boundary_path),
+                    image_paths=image_paths,
+                )
+
+            st.success("District processing completed successfully.")
+
+            st.write("Generated processing outputs:")
+            for name, path in result.items():
+                st.write(f"**{name}:** `{path}`")
+
+            st.rerun()
+
+        except Exception as error:
+            st.error(f"District processing failed: {error}")
+
+# --------------------------------------------------
+# Discover district processing runs
+# --------------------------------------------------
+
+runs = discover_runs()
+
+if not runs:
+    st.warning(
+        "No completed district processing runs were found. "
+        "Process a district and its three Sentinel-2 images first."
+    )
     st.stop()
 
 
-# Summary metrics
-eligible = data[data["coverage_eligible"].astype(str).str.lower() == "true"]
-investigation = data[
-    data["coverage_status"].astype(str).str.lower()
-    == "investigation_only"
+district_options = sorted(
+    {
+        run["district_name"]
+        for run in runs
+    }
+)
+
+st.sidebar.title("MosquitoWatch")
+st.sidebar.subheader("Study area")
+
+selected_district = st.sidebar.selectbox(
+    "Select district",
+    district_options,
+)
+
+district_runs = [
+    run for run in runs
+    if run["district_name"] == selected_district
 ]
+
+selected_run_id = st.sidebar.selectbox(
+    "Select processing run",
+    [run["run_id"] for run in district_runs],
+)
+
+selected_run = next(
+    run for run in district_runs
+    if run["run_id"] == selected_run_id
+)
+
+
+# --------------------------------------------------
+# Load selected candidate results
+# --------------------------------------------------
+
+@st.cache_data
+def cached_load_candidates(csv_path):
+    return load_candidates(csv_path)
+
+
+try:
+    data = cached_load_candidates(
+        str(selected_run["csv_path"])
+    )
+
+except Exception as error:
+    st.error(f"Could not load candidate results: {error}")
+    st.stop()
+
+
+district_name = str(data["district_name"].iloc[0])
+
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Processing information")
+st.sidebar.write(f"**District:** {district_name}")
+st.sidebar.write(f"**Run ID:** {selected_run_id}")
+st.sidebar.write(f"**Candidates:** {len(data)}")
+
+st.sidebar.caption(
+    "Results represent potential habitat candidates, not confirmed breeding sites."
+)
+
+
+# --------------------------------------------------
+# Candidate filters
+# --------------------------------------------------
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Candidate filters")
+
+categories = [
+    "All categories",
+    "Higher screening priority",
+    "Further investigation",
+    "Limited temporal evidence",
+]
+
+selected_category = st.sidebar.selectbox(
+    "Screening category",
+    categories,
+)
+
+if selected_category == "All categories":
+    displayed = data.copy()
+else:
+    displayed = data[
+        data["screening_category"] == selected_category
+    ].copy()
+
+
+# --------------------------------------------------
+# Summary metrics
+# --------------------------------------------------
+
+st.subheader(f"{district_name} screening overview")
+
+higher = (
+    data["screening_category"] == "Higher screening priority"
+).sum()
+
+further = (
+    data["screening_category"] == "Further investigation"
+).sum()
+
+limited = (
+    data["screening_category"] == "Limited temporal evidence"
+).sum()
 
 col1, col2, col3, col4 = st.columns(4)
 
 col1.metric("Total candidates", len(data))
-col2.metric("Coverage eligible", len(eligible))
-col3.metric("Investigation only", len(investigation))
-col4.metric("Confirmed breeding sites", 0)
+col2.metric("Higher screening priority", int(higher))
+col3.metric("Further investigation", int(further))
+col4.metric("Limited temporal evidence", int(limited))
 
 
 st.divider()
 
-# Candidate filtering
-st.sidebar.title("MosquitoWatch")
-st.sidebar.caption("Lusaka District Screening System")
 
-st.sidebar.markdown("---")
+# --------------------------------------------------
+# Candidate map
+# --------------------------------------------------
 
-st.sidebar.subheader("Candidate filters")
+st.subheader("Candidate distribution map")
 
-filter_choice = st.sidebar.radio(
-    "Display candidates",
-    [
-        "All candidates",
-        "Coverage eligible",
-        "Investigation only",
-    ],
-)
-
-if filter_choice == "Coverage eligible":
-    displayed = eligible
-elif filter_choice == "Investigation only":
-    displayed = investigation
-else:
-    displayed = data
-
-st.sidebar.markdown("---")
-
-st.sidebar.subheader("Study information")
-st.sidebar.write("**Study area:** Lusaka District, Zambia")
-st.sidebar.write("**Primary satellite:** Sentinel-2")
-st.sidebar.write("**Supporting satellite:** Sentinel-1")
-st.sidebar.write("**Candidates:** 6")
-
-st.sidebar.markdown("---")
-
-st.sidebar.caption(
-    "Screening results are preliminary. "
-    "Ground verification is required."
-)
-
-
-# Map
-st.subheader("Candidate distribution")
-
-map_data = displayed[["latitude", "longitude"]].dropna()
+map_data = displayed[
+    ["latitude", "longitude"]
+].dropna()
 
 if not map_data.empty:
-    st.map(map_data, zoom=10)
+    st.map(map_data, zoom=9)
 else:
-    st.warning("No coordinates available for the selected candidates.")
+    st.info("No candidates with valid coordinates in this filter.")
 
 
-# Candidate summary
-st.subheader("Candidate ranking and status")
+# --------------------------------------------------
+# Candidate results table
+# --------------------------------------------------
 
-st.info(
-    "Eligibility refers to temporal satellite-data coverage. "
-    "It does not confirm the presence of water or mosquito breeding."
-)
+st.subheader("Candidate screening results")
 
-summary_columns = [
+table_columns = [
     "candidate_id",
-    "final_rank",
-    "coverage_status",
-    "overall_assessment",
-    "uncertainty_status",
-    "field_verification_status",
-    "breeding_site_confirmation",
+    "screening_category",
+    "pixel_count",
+    "area_hectares",
+    "persistence_pct",
+    "observation_coverage_pct",
+    "repeated_detection_pct",
+    "all_three_dates_pct",
 ]
-
-summary_columns = [
-    column for column in summary_columns
-    if column in displayed.columns
-]
-
-summary_table = displayed[summary_columns].copy()
-
-summary_table = summary_table.rename(
-    columns={
-        "candidate_id": "Candidate ID",
-        "final_rank": "Final Rank",
-        "coverage_status": "Coverage Status",
-        "overall_assessment": "Overall Assessment",
-        "uncertainty_status": "Uncertainty",
-        "field_verification_status": "Field Verification",
-        "breeding_site_confirmation": "Breeding Site Confirmation",
-    }
-)
 
 st.dataframe(
-    summary_table,
-    width="stretch",
+    displayed[table_columns],
+    use_container_width=True,
     hide_index=True,
 )
 
-st.caption(
-    "All candidates require field verification. "
-    "No mosquito breeding activity has been confirmed."
-)
 
-# Individual candidate details
+# --------------------------------------------------
+# Candidate details
+# --------------------------------------------------
+
 st.divider()
-st.header("Candidate investigation")
+st.subheader("Candidate details")
 
-if not displayed.empty:
-    selected_id = st.selectbox(
-        "Select a candidate",
-        displayed["candidate_id"].tolist(),
-    )
-
-    candidate = data[
-        data["candidate_id"] == selected_id
-    ].iloc[0]
-
-    st.subheader(selected_id)
-
-    a, b, c = st.columns(3)
-
-    a.metric(
-        "Final rank",
-        int(candidate["final_rank"])
-        if pd.notna(candidate["final_rank"])
-        else "Not ranked",
-    )
-
-    b.metric(
-        "Coverage status",
-        str(candidate["coverage_status"]),
-    )
-
-    c.metric(
-        "Priority score (original)",
-        round(float(candidate["priority_score"]), 2),
-    )
-
-    # Location
-    st.markdown("**Geographic location**")
-    st.write(
-        f"Longitude: {candidate['longitude']}  |  "
-        f"Latitude: {candidate['latitude']}"
-    )
-
-    # Evidence and interpretation
-    evidence_fields = [
-        ("Spectral evidence", "spectral_evidence"),
-        ("Spectral limitation", "spectral_limitation"),
-        ("Land-cover context", "landcover_context"),
-        ("Land-cover limitation", "landcover_limitation"),
-        ("Visual evidence", "visual_evidence"),
-        ("Visual limitation", "visual_limitation"),
-        ("Radar temporal evidence", "radar_temporal_evidence"),
-        ("Radar limitation", "radar_limitation"),
-        ("Overall assessment", "overall_assessment"),
-        ("Candidate interpretation", "candidate_interpretation"),
-        ("Uncertainty", "uncertainty_status"),
-        ("Field verification objective", "field_verification_objective"),
-        ("Field verification status", "field_verification_status"),
-        ("Breeding-site confirmation", "breeding_site_confirmation"),
-        ("Mosquito breeding activity", "mosquito_breeding_activity"),
-    ]
-
-    st.markdown("### Evidence and interpretation")
-
-    for label, field in evidence_fields:
-        if field in candidate.index:
-            st.markdown(f"**{label}**")
-            st.write(str(candidate[field]))
-
-    # Sentinel-1 measurements
-    radar_fields = [
-        "VV_mean_dB",
-        "VH_mean_dB",
-        "VV_std_dB",
-        "VH_std_dB",
-        "VV_range_dB",
-        "VH_range_dB",
-        "number_of_dates",
-    ]
-
-    available_radar = [
-        field for field in radar_fields
-        if field in candidate.index
-    ]
-
-    if available_radar:
-        st.markdown("### Sentinel-1 measurements")
-        radar_data = pd.DataFrame({
-            "Measurement": available_radar,
-            "Value": [
-                candidate[field] for field in available_radar
-            ],
-        })
-        st.dataframe(
-            radar_data,
-            width="stretch",
-            hide_index=True,
-        )
-
-    # Existing satellite inspection image
-    image_path = (
-        DATA_DIR / f"candidate_{selected_id}_satellite_inspection.png"
-    )
-
-    if image_path.exists():
-        st.markdown("### Satellite inspection image")
-        st.image(str(image_path), width="stretch")
+if displayed.empty:
+    st.info("No candidates match the selected filter.")
 
 else:
-    st.warning("No candidates match the selected filter.")
+    candidate_ids = displayed["candidate_id"].tolist()
+
+    selected_candidate_id = st.selectbox(
+        "Select candidate",
+        candidate_ids,
+    )
+
+    candidate = displayed[
+        displayed["candidate_id"] == selected_candidate_id
+    ].iloc[0]
+
+    st.markdown(f"### {selected_candidate_id}")
+
+    st.write(
+        f"**Screening category:** "
+        f"{candidate['screening_category']}"
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Candidate area",
+        f"{candidate['area_hectares']:.3f} ha",
+    )
+
+    col2.metric(
+        "Persistence",
+        f"{candidate['persistence_pct']:.2f}%",
+    )
+
+    col3.metric(
+        "Repeated detection",
+        f"{candidate['repeated_detection_pct']:.2f}%",
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Pixels",
+        int(candidate["pixel_count"]),
+    )
+
+    col2.metric(
+        "Water observations",
+        int(candidate["water_observations"]),
+    )
+
+    col3.metric(
+        "Valid observations",
+        int(candidate["valid_observations"]),
+    )
+
+    col1, col2 = st.columns(2)
+
+    col1.metric(
+        "Observation coverage",
+        f"{candidate['observation_coverage_pct']:.2f}%",
+    )
+
+    col2.metric(
+        "Detected on all three dates",
+        f"{candidate['all_three_dates_pct']:.2f}%",
+    )
+
+    st.write(
+        f"**Coordinates:** "
+        f"{candidate['latitude']:.6f}, "
+        f"{candidate['longitude']:.6f}"
+    )
+
+    st.caption(
+        "These measurements describe satellite screening evidence. "
+        "They do not establish mosquito presence or breeding activity."
+    )
 
 
-# Export
+# --------------------------------------------------
+# CSV export
+# --------------------------------------------------
+
 st.divider()
-st.header("Export results")
+st.subheader("Export screening results")
 
 csv_data = displayed.to_csv(index=False).encode("utf-8")
 
 st.download_button(
-    label="Download candidate results (CSV)",
+    label="Download filtered candidates (CSV)",
     data=csv_data,
-    file_name="lusaka_candidate_screening_results.csv",
+    file_name=(
+        f"{selected_district.lower().replace(' ', '_')}_"
+        f"{selected_run_id}_screening_results.csv"
+    ),
     mime="text/csv",
 )
 
+
+# --------------------------------------------------
 # Field verification management
+# --------------------------------------------------
+
 st.divider()
 st.header("Field Verification Management")
 
 st.info(
     "Record observations collected during field visits. "
     "Field observations are separate from satellite evidence "
-    "and do not independently confirm mosquito breeding."
+    "and must be interpreted independently."
 )
 
-# Initialise the database
 init_db()
 
-# Candidate selection
-candidate_ids = sorted(data["candidate_id"].dropna().unique().tolist())
-
-selected_field_candidate = st.selectbox(
-    "Select candidate for field verification",
-    candidate_ids,
-    key="field_candidate",
-)
-
-st.markdown("### Register a field visit")
-
-with st.form("field_verification_form"):
-
-    verification_status = st.selectbox(
-        "Verification status",
-        VERIFICATION_STATUSES,
+if displayed.empty:
+    st.warning(
+        "Select a category containing candidates before recording verification."
     )
 
-    visit_date = st.date_input(
-        "Visit date",
-        value=None,
+else:
+    field_candidate_id = st.selectbox(
+        "Candidate for field verification",
+        displayed["candidate_id"].tolist(),
+        key="field_candidate",
     )
 
-    water_presence = st.selectbox(
-        "Water presence",
-        WATER_PRESENCE_OPTIONS,
-    )
+    with st.form("field_verification_form"):
 
-    observations = st.text_area(
-        "General observations",
-        placeholder="Enter observations from the field visit...",
-    )
+        verification_status = st.selectbox(
+            "Verification status",
+            VERIFICATION_STATUSES,
+        )
 
-    follow_up_notes = st.text_area(
-        "Follow-up notes",
-        placeholder="Enter any follow-up actions required...",
-    )
+        visit_date = st.date_input(
+            "Visit date",
+            value=None,
+        )
 
-    submitted = st.form_submit_button("Save field record")
+        water_presence = st.selectbox(
+            "Water presence",
+            WATER_PRESENCE_OPTIONS,
+        )
 
-    if submitted:
-        if verification_status == "Visited" and visit_date is None:
-            st.error("Please provide a visit date for a completed visit.")
-        else:
-            saved_date = (
-                visit_date.isoformat()
-                if visit_date is not None
-                else None
-            )
+        observations = st.text_area(
+            "Field observations",
+        )
 
+        follow_up_notes = st.text_area(
+            "Follow-up notes",
+        )
+
+        submitted = st.form_submit_button(
+            "Save field verification"
+        )
+
+        if submitted:
             add_record(
-                candidate_id=selected_field_candidate,
-                district_name="Lusaka District",
+                candidate_id=field_candidate_id,
+                district_name=district_name,
                 verification_status=verification_status,
-                visit_date=saved_date,
+                visit_date=(
+                    visit_date.isoformat()
+                    if visit_date else None
+                ),
                 water_presence=water_presence,
                 observations=observations,
                 follow_up_notes=follow_up_notes,
@@ -438,142 +552,146 @@ with st.form("field_verification_form"):
             st.rerun()
 
 
-# Display existing records
-st.markdown("### Saved field verification records")
+    st.subheader("Existing field verification records")
 
-records = get_records(selected_field_candidate)
-
-if records:
-    records_df = pd.DataFrame(records)
-
-    visible_columns = [
-        "id",
-        "candidate_id",
-        "district_name",
-        "verification_status",
-        "visit_date",
-        "water_presence",
-        "observations",
-        "follow_up_notes",
-    ]
-
-    st.dataframe(
-        records_df[visible_columns],
-        width="stretch",
-        hide_index=True,
+    records = get_records(
+        candidate_id=field_candidate_id,
+        district_name=district_name,
     )
 
-    st.markdown("### Update or delete a record")
+    if records:
+        records_df = pd.DataFrame(records)
 
-    record_options = {
-        f"Record {record['id']} — {record['verification_status']}": record
-        for record in records
-    }
-
-    selected_record_label = st.selectbox(
-        "Select record",
-        list(record_options.keys()),
-        key="record_to_manage",
-    )
-
-    selected_record = record_options[selected_record_label]
-
-    with st.form("update_field_record_form"):
-
-        updated_status = st.selectbox(
-            "Updated verification status",
-            VERIFICATION_STATUSES,
-            index=VERIFICATION_STATUSES.index(
-                selected_record["verification_status"]
-            ),
+        st.dataframe(
+            records_df,
+            use_container_width=True,
+            hide_index=True,
         )
 
-        existing_date = selected_record["visit_date"]
+        record_options = {
+            f"Record {record['id']} — {record['verification_status']}":
+                record
+            for record in records
+        }
 
-        updated_date = st.date_input(
-            "Updated visit date",
-            value=(
-                datetime.strptime(existing_date, "%Y-%m-%d").date()
-                if existing_date
-                else None
-            ),
+        selected_record_label = st.selectbox(
+            "Select record to update or delete",
+            list(record_options.keys()),
         )
 
-        updated_water = st.selectbox(
-            "Updated water presence",
-            WATER_PRESENCE_OPTIONS,
-            index=WATER_PRESENCE_OPTIONS.index(
-                selected_record["water_presence"]
-            ),
-        )
+        selected_record = record_options[
+            selected_record_label
+        ]
 
-        updated_observations = st.text_area(
-            "Updated observations",
-            value=selected_record["observations"] or "",
-        )
+        with st.form("update_verification_form"):
 
-        updated_follow_up = st.text_area(
-            "Updated follow-up notes",
-            value=selected_record["follow_up_notes"] or "",
-        )
+            updated_status = st.selectbox(
+                "Verification status",
+                VERIFICATION_STATUSES,
+                index=VERIFICATION_STATUSES.index(
+                    selected_record["verification_status"]
+                ),
+            )
 
-        update_submitted = st.form_submit_button("Update record")
+            existing_date = selected_record["visit_date"]
 
-        if update_submitted:
-            if updated_status == "Visited" and updated_date is None:
-                st.error("Please provide a visit date for a completed visit.")
-            else:
+            updated_date = st.date_input(
+                "Visit date",
+                value=(
+                    date.fromisoformat(existing_date)
+                    if existing_date else None
+                ),
+            )
+
+            updated_water = st.selectbox(
+                "Water presence",
+                WATER_PRESENCE_OPTIONS,
+                index=WATER_PRESENCE_OPTIONS.index(
+                    selected_record["water_presence"]
+                ),
+            )
+
+            updated_observations = st.text_area(
+                "Field observations",
+                value=selected_record["observations"] or "",
+            )
+
+            updated_notes = st.text_area(
+                "Follow-up notes",
+                value=selected_record["follow_up_notes"] or "",
+            )
+
+            update_submitted = st.form_submit_button(
+                "Update record"
+            )
+
+            if update_submitted:
                 update_record(
                     record_id=selected_record["id"],
                     verification_status=updated_status,
                     visit_date=(
                         updated_date.isoformat()
-                        if updated_date is not None
-                        else None
+                        if updated_date else None
                     ),
                     water_presence=updated_water,
                     observations=updated_observations,
-                    follow_up_notes=updated_follow_up,
+                    follow_up_notes=updated_notes,
                 )
 
-                st.success("Field record updated.")
+                st.success("Field verification record updated.")
                 st.rerun()
 
-    if st.button("Delete selected field record"):
-        delete_record(selected_record["id"])
-        st.success("Field record deleted.")
-        st.rerun()
+        if st.button("Delete selected record"):
+            delete_record(selected_record["id"])
+            st.success("Field verification record deleted.")
+            st.rerun()
 
-else:
-    st.info("No field verification records have been saved for this candidate yet.")
+    else:
+        st.info("No field verification records for this candidate.")
 
+
+# --------------------------------------------------
 # Automated data quality checks
+# --------------------------------------------------
+
 st.divider()
 st.header("Automated Data Quality Checks")
 
 quality_results = run_data_quality_checks(data)
 
-passed_checks = (quality_results["status"] == "PASS").sum()
-failed_checks = (quality_results["status"] == "FAIL").sum()
+passed = (
+    quality_results["status"] == "PASS"
+).sum()
 
-quality_col1, quality_col2 = st.columns(2)
+failed = (
+    quality_results["status"] == "FAIL"
+).sum()
 
-quality_col1.metric("Checks passed", int(passed_checks))
-quality_col2.metric("Checks failed", int(failed_checks))
+col1, col2 = st.columns(2)
+
+col1.metric("Checks passed", int(passed))
+col2.metric("Checks failed", int(failed))
 
 st.dataframe(
     quality_results,
-    width="stretch",
+    use_container_width=True,
     hide_index=True,
 )
 
-if failed_checks == 0:
+if failed == 0:
     st.success("All automated data quality checks passed.")
 else:
-    st.warning("One or more data quality checks need attention.")
+    st.warning(
+        "Some data quality checks failed. Review the results above."
+    )
+
+
+# --------------------------------------------------
+# Footer
+# --------------------------------------------------
+
+st.divider()
 
 st.caption(
-    "Research screening output — candidate locations and satellite "
-    "evidence require appropriate ground verification. "
-    "Breeding activity has not been confirmed."
+    "MosquitoWatch | Geospatial Mosquito Habitat Screening System"
 )

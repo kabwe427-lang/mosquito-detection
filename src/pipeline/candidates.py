@@ -162,7 +162,8 @@ def extract_candidates(
                 screening_category = "Further investigation"
 
             else:
-                screening_category = "Limited temporal evidence"                                                            records.append({
+                screening_category = "Limited temporal evidence"
+            records.append({
                 "pixel_count": pixel_count,
                 "area_m2": round(area_m2, 2),
                 "area_hectares": round(area_m2 / 10000, 5),

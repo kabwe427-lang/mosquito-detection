@@ -1,8 +1,15 @@
 from pathlib import Path
-from datetime import date
+from datetime import date, datetime
+import re
+import sys
 
 import pandas as pd
 import streamlit as st
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 try:
     from src.dashboard.field_verification import (
@@ -16,6 +23,8 @@ try:
     )
     from src.dashboard.data_quality import run_data_quality_checks
     from src.dashboard.results import discover_runs, load_candidates
+    from src.pipeline.runner import run_district_pipeline
+    from src.dashboard.auth import require_login
 
 except ModuleNotFoundError:
     from field_verification import (
@@ -29,6 +38,8 @@ except ModuleNotFoundError:
     )
     from data_quality import run_data_quality_checks
     from results import discover_runs, load_candidates
+    from pipeline.runner import run_district_pipeline
+    from auth import require_login
 
 
 st.set_page_config(
@@ -36,7 +47,8 @@ st.set_page_config(
     page_icon="🛰️",
     layout="wide",
 )
-
+# Require login before accessing the dashboard
+require_login()
 
 # --------------------------------------------------
 # Application heading
@@ -56,6 +68,134 @@ st.info(
     "do not confirm mosquito breeding activity. Field verification is required."
 )
 
+
+# --------------------------------------------------
+# District image and boundary upload
+# --------------------------------------------------
+
+st.header("Process a new district")
+
+st.write(
+    "Upload a district boundary and exactly three Sentinel-2 "
+    "GeoTIFF images from different acquisition dates."
+)
+
+with st.form("district_processing_form"):
+    district_name = st.text_input(
+        "District name",
+        placeholder="e.g. Lusaka",
+    )
+
+    boundary_file = st.file_uploader(
+        "District boundary (GeoJSON)",
+        type=["geojson", "json"],
+        accept_multiple_files=False,
+    )
+
+    image_files = st.file_uploader(
+        "Three Sentinel-2 images (GeoTIFF)",
+        type=["tif", "tiff"],
+        accept_multiple_files=True,
+    )
+
+    process_submitted = st.form_submit_button(
+        "Process district"
+    )
+
+if process_submitted:
+    if not district_name.strip():
+        st.error("Please enter a district name.")
+
+    elif boundary_file is None:
+        st.error("Please upload the district boundary.")
+
+    elif image_files is None or len(image_files) != 3:
+        st.error("Please upload exactly three Sentinel-2 images.")
+
+    else:
+        image_dates = []
+
+        for uploaded_file in image_files:
+            match = re.search(
+                r"(?<!\d)(20\d{6})(?!\d)",
+                Path(uploaded_file.name).name,
+            )
+
+            if not match:
+                st.error(
+                    f"Could not identify an acquisition date "
+                    f"in {uploaded_file.name}. "
+                    "Use filenames containing a YYYYMMDD date."
+                )
+                st.stop()
+
+            try:
+                datetime.strptime(match.group(1), "%Y%m%d")
+            except ValueError:
+                st.error(
+                    f"Invalid acquisition date in {uploaded_file.name}."
+                )
+                st.stop()
+
+            image_dates.append(match.group(1))
+
+        if len(set(image_dates)) != 3:
+            st.error(
+                "The three Sentinel-2 images must have "
+                "three different acquisition dates."
+            )
+            st.stop()
+
+        safe_district = re.sub(
+            r"[^a-zA-Z0-9_-]+",
+            "_",
+            district_name.strip().lower(),
+        ).strip("_")
+
+        upload_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        upload_dir = (
+            Path("data/raw/uploads")
+            / safe_district
+            / upload_id
+        )
+
+        upload_dir.mkdir(parents=True, exist_ok=False)
+
+        boundary_path = upload_dir / "district_boundary.geojson"
+        boundary_path.write_bytes(boundary_file.getvalue())
+
+        image_paths = []
+
+        for index, uploaded_file in enumerate(image_files, start=1):
+            image_name = Path(uploaded_file.name).name
+
+            if not image_name.lower().endswith((".tif", ".tiff")):
+                st.error("One of the uploaded files is not a GeoTIFF.")
+                st.stop()
+
+            image_path = upload_dir / f"{index}_{image_name}"
+            image_path.write_bytes(uploaded_file.getvalue())
+            image_paths.append(str(image_path))
+
+        try:
+            with st.spinner("Processing district satellite imagery..."):
+                result = run_district_pipeline(
+                    district_name=district_name.strip(),
+                    boundary_path=str(boundary_path),
+                    image_paths=image_paths,
+                )
+
+            st.success("District processing completed successfully.")
+
+            st.write("Generated processing outputs:")
+            for name, path in result.items():
+                st.write(f"**{name}:** `{path}`")
+
+            st.rerun()
+
+        except Exception as error:
+            st.error(f"District processing failed: {error}")
 
 # --------------------------------------------------
 # Discover district processing runs
